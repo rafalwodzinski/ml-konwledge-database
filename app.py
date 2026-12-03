@@ -8,6 +8,7 @@ from src.chunker import TextChunker
 from src.config import config
 from src.database.repository import DatabaseRepository
 from src.exact_search import search_exact_match
+from src.ner import NERExtractor
 from src.search import TFIDFSearchEngine
 
 
@@ -21,6 +22,9 @@ def initialize_session_state() -> None:
 
     if "uploaded_docs" not in st.session_state:
         st.session_state.uploaded_docs = []
+
+    if "ner_extractor" not in st.session_state:
+        st.session_state.ner_extractor = NERExtractor()
 
 
 def highlight_keyword(text: str, keyword: str) -> str:
@@ -69,7 +73,7 @@ def main() -> None:
             title = Path(file_name).stem.replace("_", " ").title()
 
             if st.button("Process & Index Document", use_container_width=True):
-                with st.spinner("Chunking and saving to database..."):
+                with st.spinner("Chunking, extracting NER entities, and saving to database..."):
                     chunker = TextChunker(
                         chunk_size=config.CHUNK_SIZE_WORDS,
                         overlap=config.CHUNK_OVERLAP_WORDS,
@@ -77,11 +81,20 @@ def main() -> None:
                     cleaned = chunker.clean_text(raw_text)
                     chunks = chunker.chunk_text(cleaned)
 
-                    # Persist to SQLite
+                    # Rule #2: Extract NER entities ONLY at ingestion time
+                    chunk_entities = None
+                    try:
+                        ner_extractor: NERExtractor = st.session_state.ner_extractor
+                        chunk_entities = ner_extractor.extract_entities_batch(chunks)
+                    except (ImportError, OSError) as err:
+                        st.warning(f"NER extraction skipped: {err}")
+
+                    # Persist to SQLite (with N:M entity links if extracted)
                     doc_id = repo.ingest_document_with_chunks(
                         title=title,
                         raw_content=raw_text,
                         chunks=chunks,
+                        chunk_entities=chunk_entities,
                     )
 
                     # Add to session state
