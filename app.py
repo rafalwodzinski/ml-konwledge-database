@@ -166,7 +166,11 @@ def main() -> None:
         with search_col2:
             search_mode = st.selectbox(
                 "Search Algorithm:",
-                options=["Exact Match (Keyword)", "TF-IDF (Cosine Similarity)"],
+                options=[
+                    "Exact Match (Keyword)",
+                    "TF-IDF (Cosine Similarity)",
+                    "Semantic Search (BERT / all-MiniLM-L6-v2)",
+                ],
             )
 
         top_k = st.slider("Max results (Top-K):", min_value=1, max_value=20, value=5)
@@ -208,6 +212,31 @@ def main() -> None:
                             col_head, col_score = st.columns([4, 1])
                             col_head.markdown(f"### #{rank} 📄 {res['document_title']}")
                             col_score.metric("TF-IDF Score", f"{res['score']:.4f}")
+
+                            st.markdown(res["chunk_text"])
+                            st.caption(
+                                f"Chunk Index: {res['chunk_index']} | "
+                                f"Parent Doc ID: {res['document_id']} | "
+                                f"Chunk ID: {res['chunk_id']}"
+                            )
+
+            elif search_mode == "Semantic Search (BERT / all-MiniLM-L6-v2)":
+                st.markdown(f"##### Ranked Semantic Search results for: `'{query}'`")
+                try:
+                    with st.spinner("Computing semantic similarity..."):
+                        semantic_results = searcher.search_semantic(query, top_k=top_k)
+                except ImportError as err:
+                    st.error(str(err))
+                    semantic_results = []
+
+                if not semantic_results:
+                    st.warning(f"No semantic matches found for query: `{query}`.")
+                else:
+                    for rank, res in enumerate(semantic_results, start=1):
+                        with st.container(border=True):
+                            col_head, col_score = st.columns([4, 1])
+                            col_head.markdown(f"### #{rank} 📄 {res['document_title']}")
+                            col_score.metric("Cosine Score", f"{res['score']:.4f}")
 
                             st.markdown(res["chunk_text"])
                             st.caption(
