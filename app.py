@@ -7,9 +7,9 @@ import streamlit as st
 from src.chunker import TextChunker
 from src.config import config
 from src.database.repository import DatabaseRepository
-from src.exact_search import search_exact_match
 from src.ner import NERExtractor
 from src.search import TFIDFSearchEngine
+from src.ui_helpers import DEFAULT_SNIPPET_MAX_CHARS, run_side_by_side_search
 
 
 def initialize_session_state() -> None:
@@ -33,6 +33,55 @@ def highlight_keyword(text: str, keyword: str) -> str:
         return text
     pattern = re.compile(rf"({re.escape(keyword.strip())})", re.IGNORECASE)
     return pattern.sub(r"**\1**", text)
+
+
+def render_result_column(
+    column: Any,
+    header: str,
+    subtitle: str,
+    results: List[Dict[str, Any]],
+    empty_message: str,
+    error_message: str = "",
+    show_match_count: bool = False,
+) -> None:
+    """Renders an independent column of search results with percentage scores and safe markdown."""
+    with column:
+        st.markdown(f"### {header}", unsafe_allow_html=False)
+        st.caption(subtitle)
+        st.divider()
+
+        if error_message:
+            st.error(error_message)
+            return
+
+        if not results:
+            st.info(empty_message)
+            return
+
+        for rank, res in enumerate(results, start=1):
+            with st.container(border=True):
+                title_col, score_col = st.columns([3, 1])
+                title_col.markdown(
+                    f"**#{rank} 📄 {res['document_title']}**",
+                    unsafe_allow_html=False,
+                )
+                score_col.markdown(
+                    f"**{res['score_pct']}**",
+                    unsafe_allow_html=False,
+                )
+
+                if show_match_count and "match_count" in res:
+                    st.caption(f"Exact occurrences: {res['match_count']}")
+
+                st.markdown(res["snippet"], unsafe_allow_html=False)
+
+                with st.expander("Full chunk"):
+                    st.markdown(res["chunk_text"], unsafe_allow_html=False)
+                    st.caption(
+                        f"Chunk #{res['chunk_index']} | "
+                        f"Doc ID: {res['document_id']} | "
+                        f"Chunk ID: {res['chunk_id']}"
+                    )
 
 
 def main() -> None:
@@ -165,98 +214,91 @@ def main() -> None:
                         words = ch["chunk_text"].split()
                         st.caption(f"Word count: {len(words)} words")
 
-    # --- TAB 2: Search ---
+    # --- TAB 2: Search (3-Column Side-by-Side Comparison) ---
     with tab_search:
-        st.subheader("Search Engine")
+        st.subheader("Side-by-Side Search Comparison")
+        st.caption(
+            "Press Enter in the search bar below to run Keyword, TF-IDF, and Semantic Search "
+            "simultaneously across all indexed chunks."
+        )
 
-        search_col1, search_col2 = st.columns([3, 1])
-        with search_col1:
-            query = st.text_input(
-                "Search query:",
-                value="neural",
-                placeholder="Enter search phrase (e.g. 'neural', 'deep learning')...",
+        # Wide bordered search frame
+        with st.container(border=True):
+            with st.form("comparison_search_form", border=False):
+                input_col, topk_col, btn_col = st.columns([5, 1.5, 1.2])
+                with input_col:
+                    query = st.text_input(
+                        "Search query:",
+                        value=st.session_state.get("last_query", ""),
+                        placeholder="Type a query and press Enter (e.g. 'artificial brain learning from data' or 'neural')...",
+                        label_visibility="collapsed",
+                    )
+                with topk_col:
+                    top_k = st.number_input(
+                        "Top-K",
+                        min_value=1,
+                        max_value=20,
+                        value=5,
+                        step=1,
+                        label_visibility="collapsed",
+                    )
+                with btn_col:
+                    submitted = st.form_submit_button(
+                        "🔍 Compare",
+                        use_container_width=True,
+                        type="primary",
+                    )
+
+        if submitted and query.strip():
+            st.session_state.last_query = query.strip()
+
+        active_query = st.session_state.get("last_query", "").strip()
+        if active_query:
+            with st.spinner("Evaluating Keyword, TF-IDF, and Semantic Search..."):
+                comparison = run_side_by_side_search(
+                    query=active_query,
+                    searcher=searcher,
+                    top_k=int(top_k),
+                    snippet_chars=DEFAULT_SNIPPET_MAX_CHARS,
+                )
+
+            st.markdown(
+                f"Showing top **{int(top_k)}** results per algorithm for: **`{active_query}`**",
+                unsafe_allow_html=False,
             )
-        with search_col2:
-            search_mode = st.selectbox(
-                "Search Algorithm:",
-                options=[
-                    "Exact Match (Keyword)",
-                    "TF-IDF (Cosine Similarity)",
-                    "Semantic Search (BERT / all-MiniLM-L6-v2)",
-                ],
+
+            col1, col2, col3 = st.columns(3, gap="medium")
+
+            render_result_column(
+                column=col1,
+                header="🔤 Keyword",
+                subtitle="Exact substring match (case-insensitive)",
+                results=comparison["keyword"],
+                empty_message=f"No exact substring match found for '{active_query}'.",
+                show_match_count=True,
             )
 
-        top_k = st.slider("Max results (Top-K):", min_value=1, max_value=20, value=5)
+            render_result_column(
+                column=col2,
+                header="📊 TF-IDF",
+                subtitle="Sparse matrix • English stop-words removed",
+                results=comparison["tfidf"],
+                empty_message=f"No lexical TF-IDF match found for '{active_query}'.",
+            )
 
-        if query:
-            chunks_to_search = repo.get_all_chunks_with_parent_info()
-
-            if search_mode == "Exact Match (Keyword)":
-                st.markdown(f"##### Results for exact phrase: `'{query}'`")
-                results = search_exact_match(query, chunks_to_search)[:top_k]
-
-                if not results:
-                    st.warning(f"No exact matches found for keyword: `{query}`.")
-                else:
-                    st.success(f"Found {len(results)} matching chunks containing `{query}`.")
-                    for rank, res in enumerate(results, start=1):
-                        with st.container(border=True):
-                            col_head, col_badge = st.columns([4, 1])
-                            col_head.markdown(f"### #{rank} 📄 {res['document_title']}")
-                            col_badge.caption(f"Occurrences: **{res['match_count']}**")
-
-                            highlighted = highlight_keyword(res["chunk_text"], query)
-                            st.markdown(highlighted)
-                            st.caption(
-                                f"Chunk Index: {res['chunk_index']} | "
-                                f"Parent Doc ID: {res['document_id']} | "
-                                f"Chunk ID: {res['chunk_id']}"
-                            )
-
-            elif search_mode == "TF-IDF (Cosine Similarity)":
-                st.markdown(f"##### Ranked TF-IDF results for: `'{query}'`")
-                tfidf_results = searcher.search_tfidf(query, top_k=top_k)
-
-                if not tfidf_results:
-                    st.warning(f"No relevant chunks found for query: `{query}`.")
-                else:
-                    for rank, res in enumerate(tfidf_results, start=1):
-                        with st.container(border=True):
-                            col_head, col_score = st.columns([4, 1])
-                            col_head.markdown(f"### #{rank} 📄 {res['document_title']}")
-                            col_score.metric("TF-IDF Score", f"{res['score']:.4f}")
-
-                            st.markdown(res["chunk_text"])
-                            st.caption(
-                                f"Chunk Index: {res['chunk_index']} | "
-                                f"Parent Doc ID: {res['document_id']} | "
-                                f"Chunk ID: {res['chunk_id']}"
-                            )
-
-            elif search_mode == "Semantic Search (BERT / all-MiniLM-L6-v2)":
-                st.markdown(f"##### Ranked Semantic Search results for: `'{query}'`")
-                try:
-                    with st.spinner("Computing semantic similarity..."):
-                        semantic_results = searcher.search_semantic(query, top_k=top_k)
-                except ImportError as err:
-                    st.error(str(err))
-                    semantic_results = []
-
-                if not semantic_results:
-                    st.warning(f"No semantic matches found for query: `{query}`.")
-                else:
-                    for rank, res in enumerate(semantic_results, start=1):
-                        with st.container(border=True):
-                            col_head, col_score = st.columns([4, 1])
-                            col_head.markdown(f"### #{rank} 📄 {res['document_title']}")
-                            col_score.metric("Cosine Score", f"{res['score']:.4f}")
-
-                            st.markdown(res["chunk_text"])
-                            st.caption(
-                                f"Chunk Index: {res['chunk_index']} | "
-                                f"Parent Doc ID: {res['document_id']} | "
-                                f"Chunk ID: {res['chunk_id']}"
-                            )
+            render_result_column(
+                column=col3,
+                header="🧠 Semantic",
+                subtitle=f"Dense BERT vectors ({config.EMBEDDING_MODEL_NAME}) • Cosine Similarity",
+                results=comparison["semantic"],
+                empty_message=f"No semantic results available for '{active_query}'.",
+                error_message=comparison["semantic_error"] or "",
+            )
+        else:
+            st.info(
+                "Enter a search phrase above and press **Enter** to compare Keyword, TF-IDF, "
+                "and Semantic Search side by side."
+            )
 
 
 if __name__ == "__main__":
