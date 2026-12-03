@@ -1,6 +1,6 @@
 from pathlib import Path
 import sqlite3
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
 from src.config import config
 from src.database.connection import db_session, get_db_connection, init_database
@@ -71,7 +71,7 @@ class DatabaseRepository:
         return doc_id
 
     def get_all_chunks_with_parent_info(self) -> List[Dict[str, Any]]:
-        """Retrieves all chunks joined with their parent document title."""
+        """Retrieves all chunks (including optional embedding blobs) joined with parent title."""
         with get_db_connection(self.db_path) as conn:
             cursor = conn.cursor()
             cursor.execute(
@@ -80,6 +80,7 @@ class DatabaseRepository:
                     c.id AS chunk_id,
                     c.chunk_index AS chunk_index,
                     c.chunk_text AS chunk_text,
+                    c.embedding_blob AS embedding_blob,
                     d.id AS document_id,
                     d.title AS document_title
                 FROM chunks c
@@ -89,6 +90,25 @@ class DatabaseRepository:
             )
             rows = cursor.fetchall()
             return [dict(row) for row in rows]
+
+    def update_chunk_embeddings(self, chunk_embeddings: List[Tuple[bytes, int]]) -> None:
+        """Persists pre-computed float32 embedding blobs for chunks in a single transaction.
+
+        Args:
+            chunk_embeddings: List of (embedding_blob_bytes, chunk_id) tuples.
+        """
+        if not chunk_embeddings:
+            return
+        with db_session(self.db_path) as conn:
+            cursor = conn.cursor()
+            cursor.executemany(
+                """
+                UPDATE chunks
+                SET embedding_blob = ?
+                WHERE id = ?;
+                """,
+                chunk_embeddings,
+            )
 
     def count_documents(self) -> int:
         """Returns total count of stored parent documents."""

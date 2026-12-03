@@ -2,7 +2,13 @@ from dataclasses import dataclass
 import math
 from pathlib import Path
 import re
-from typing import Any, Dict, List, Optional
+import struct
+from typing import Any, Dict, List, Optional, Sequence, Tuple
+
+try:
+    import numpy as np
+except ImportError:
+    np = None  # type: ignore
 
 from src.config import config
 from src.database.repository import DatabaseRepository
@@ -70,14 +76,34 @@ class SearchResult:
 
 
 class TFIDFSearchEngine:
-    """TF-IDF Search Engine fitted ONCE at startup across all database chunks (Rule #3)."""
+    """Unified search engine supporting TF-IDF (sparse), Exact Match, and Semantic Search (dense).
 
-    def __init__(self, db_path: Optional[Path] = None) -> None:
+    Architectural compliance:
+    - Rule #2: Embeddings (all-MiniLM-L6-v2) are computed ONCE at startup/reload or ingestion
+      and persisted to SQLite (embedding_blob), never recomputed per user query.
+    - Rule #3: TF-IDF strips English stop-words on a sparse matrix; Semantic Search operates
+      on raw chunk text using dense float32 NumPy vectors and Cosine Similarity.
+    """
+
+    def __init__(
+        self,
+        db_path: Optional[Path] = None,
+        enable_semantic: bool = False,
+        semantic_model_name: str = config.EMBEDDING_MODEL_NAME,
+        semantic_model: Optional[Any] = None,
+    ) -> None:
         self.repository = DatabaseRepository(db_path or config.DB_PATH)
         self.chunk_metadata: List[Dict[str, Any]] = []
         self._sklearn_vectorizer = None
         self._sklearn_matrix = None
         self._pure_python_mode = False
+
+        # Semantic search state (Rule #2)
+        self.semantic_model_name: str = semantic_model_name
+        self._semantic_model: Optional[Any] = semantic_model
+        self._semantic_enabled: bool = enable_semantic or (semantic_model is not None)
+        self._semantic_index_ready: bool = False
+        self.chunk_embeddings: Optional[Any] = None
 
         # Try initializing with scikit-learn
         try:
@@ -90,8 +116,12 @@ class TFIDFSearchEngine:
             self._cosine_similarity = None
             self._pure_python_mode = True
 
-        # Fit vectorizer ONCE upon initialization
+        # Fit TF-IDF vectorizer ONCE upon initialization
         self._fit_index()
+
+        # Optionally pre-compute / load semantic embeddings ONCE at startup
+        if self._semantic_enabled:
+            self._fit_semantic_index()
 
     def _fit_index(self) -> None:
         """Fetches all chunks from SQLite and builds the TF-IDF representation."""
@@ -147,8 +177,200 @@ class TFIDFSearchEngine:
             self.doc_vectors.append({t: v / norm for t, v in vector.items()})
 
     def reload(self) -> None:
-        """Refreshes the index if new documents were added to the database."""
+        """Refreshes TF-IDF and (if enabled) semantic indexes after database updates."""
         self._fit_index()
+        if self._semantic_enabled or self._semantic_index_ready:
+            self._fit_semantic_index()
+
+    def _load_semantic_model(self) -> Any:
+        """Lazily loads SentenceTransformer model ONCE and enforces token truncation <= 512."""
+        if self._semantic_model is not None:
+            return self._semantic_model
+
+        try:
+            from sentence_transformers import SentenceTransformer
+        except ModuleNotFoundError as exc:
+            if exc.name == "sentence_transformers":
+                raise ImportError(
+                    "sentence-transformers is required for semantic search. "
+                    "Install it with: pip install sentence-transformers"
+                ) from exc
+            raise
+
+        model = SentenceTransformer(self.semantic_model_name)
+        # Enforce max sequence length <= 512 and tokenizer truncation safety
+        current_max = getattr(model, "max_seq_length", 512)
+        model.max_seq_length = min(current_max, 512) if current_max else 512
+        if hasattr(model, "tokenizer") and model.tokenizer is not None:
+            model.tokenizer.model_max_length = model.max_seq_length
+
+        self._semantic_model = model
+        return self._semantic_model
+
+    @staticmethod
+    def _serialize_vector(vec: Sequence[float]) -> bytes:
+        """Serializes a 1D float32 embedding vector into raw bytes for SQLite BLOB storage."""
+        if np is not None:
+            return np.asarray(vec, dtype=np.float32).tobytes()
+        return struct.pack(f"<{len(vec)}f", *[float(v) for v in vec])
+
+    @staticmethod
+    def _deserialize_vector(blob: bytes) -> Any:
+        """Deserializes SQLite BLOB bytes back into a float32 NumPy array (or list fallback)."""
+        if np is not None:
+            return np.frombuffer(blob, dtype=np.float32).copy()
+        count = len(blob) // 4
+        return list(struct.unpack(f"<{count}f", blob))
+
+    def _encode_texts(self, texts: List[str]) -> Any:
+        """Encodes raw text strings into dense float32 NumPy embeddings with truncation."""
+        model = self._load_semantic_model()
+        # SentenceTransformer.encode invokes the underlying tokenizer with truncation=True
+        # up to model.max_seq_length and converts output tensors directly to NumPy arrays.
+        raw_embeddings = model.encode(
+            texts,
+            convert_to_numpy=True,
+            show_progress_bar=False,
+        )
+        if np is not None:
+            arr = np.asarray(raw_embeddings, dtype=np.float32)
+            if arr.ndim == 1:
+                arr = arr.reshape(1, -1)
+            return arr
+        return [list(map(float, row)) for row in raw_embeddings]
+
+    def _fit_semantic_index(self) -> None:
+        """Maps all database chunks to dense vectors ONCE (reusing persisted SQLite blobs)."""
+        if not self.chunk_metadata:
+            self.chunk_metadata = self.repository.get_all_chunks_with_parent_info()
+
+        if not self.chunk_metadata:
+            self.chunk_embeddings = None
+            self._semantic_index_ready = True
+            return
+
+        vectors: List[Optional[Any]] = [None] * len(self.chunk_metadata)
+        missing_indices: List[int] = []
+        missing_texts: List[str] = []
+
+        for idx, record in enumerate(self.chunk_metadata):
+            blob = record.get("embedding_blob")
+            if blob:
+                vectors[idx] = self._deserialize_vector(blob)
+            else:
+                missing_indices.append(idx)
+                # Rule #3: Semantic search operates on raw chunk text (no stop-word stripping)
+                missing_texts.append(record["chunk_text"])
+
+        if missing_texts:
+            computed = self._encode_texts(missing_texts)
+            blobs_to_persist: List[Tuple[bytes, int]] = []
+            for local_i, global_idx in enumerate(missing_indices):
+                vec = computed[local_i]
+                vectors[global_idx] = vec
+                blob = self._serialize_vector(vec)
+                self.chunk_metadata[global_idx]["embedding_blob"] = blob
+                blobs_to_persist.append((blob, int(self.chunk_metadata[global_idx]["chunk_id"])))
+
+            self.repository.update_chunk_embeddings(blobs_to_persist)
+
+        if np is not None:
+            self.chunk_embeddings = np.vstack(vectors).astype(np.float32)
+        else:
+            self.chunk_embeddings = vectors
+
+        self._semantic_index_ready = True
+
+    def _compute_dense_cosine_similarities(self, query_embedding: Any) -> List[float]:
+        """Computes Cosine Similarity between a 1xD query embedding and NxD chunk matrix."""
+        if self.chunk_embeddings is None:
+            return []
+
+        if np is not None:
+            q_mat = np.asarray(query_embedding, dtype=np.float32)
+            if q_mat.ndim == 1:
+                q_mat = q_mat.reshape(1, -1)
+
+            if self._cosine_similarity is not None:
+                sims = self._cosine_similarity(q_mat, self.chunk_embeddings).flatten()
+                return [float(s) for s in sims]
+
+            q_vec = q_mat[0]
+            q_norm = float(np.linalg.norm(q_vec))
+            if q_norm == 0.0:
+                return [0.0] * len(self.chunk_embeddings)
+            doc_norms = np.linalg.norm(self.chunk_embeddings, axis=1) * q_norm
+            dots = self.chunk_embeddings @ q_vec
+            sims = np.divide(
+                dots,
+                doc_norms,
+                out=np.zeros(len(self.chunk_embeddings), dtype=np.float32),
+                where=doc_norms > 0,
+            )
+            return [float(s) for s in sims]
+
+        # Pure-Python cosine similarity fallback (e.g. unit tests without numpy)
+        q_vec = query_embedding[0] if isinstance(query_embedding[0], (list, tuple)) else query_embedding
+        q_norm = math.sqrt(sum(v * v for v in q_vec))
+        if q_norm == 0.0:
+            return [0.0] * len(self.chunk_embeddings)
+
+        scores: List[float] = []
+        for doc_vec in self.chunk_embeddings:
+            doc_norm = math.sqrt(sum(v * v for v in doc_vec))
+            if doc_norm == 0.0:
+                scores.append(0.0)
+            else:
+                dot = sum(a * b for a, b in zip(q_vec, doc_vec))
+                scores.append(dot / (q_norm * doc_norm))
+        return scores
+
+    def search_semantic(
+        self, query: str, top_k: int = config.DEFAULT_TOP_K
+    ) -> List[Dict[str, Any]]:
+        """Performs semantic similarity search using dense BERT embeddings (all-MiniLM-L6-v2).
+
+        Args:
+            query: Natural language user query.
+            top_k: Maximum number of top-ranked results to return.
+
+        Returns:
+            List of ranked result dicts with parent document_title, chunk_text,
+            and cosine similarity score rounded to 4 decimal places.
+        """
+        if not query or not query.strip():
+            return []
+
+        if not self._semantic_index_ready:
+            self._fit_semantic_index()
+
+        if self.chunk_embeddings is None or not self.chunk_metadata:
+            return []
+
+        query_embedding = self._encode_texts([query.strip()])
+        similarities = self._compute_dense_cosine_similarities(query_embedding)
+
+        ranked_indices = sorted(
+            range(len(similarities)),
+            key=lambda i: similarities[i],
+            reverse=True,
+        )
+
+        results: List[Dict[str, Any]] = []
+        for idx in ranked_indices[:top_k]:
+            record = self.chunk_metadata[idx]
+            results.append(
+                SearchResult(
+                    document_title=record["document_title"],
+                    chunk_text=record["chunk_text"],
+                    score=similarities[idx],
+                    chunk_id=record["chunk_id"],
+                    chunk_index=record["chunk_index"],
+                    document_id=record["document_id"],
+                ).to_dict()
+            )
+
+        return results
 
     def search_tfidf(self, query: str, top_k: int = config.DEFAULT_TOP_K) -> List[Dict[str, Any]]:
         """Converts user query, calculates cosine similarity and returns ranked results.
