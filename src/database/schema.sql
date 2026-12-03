@@ -21,3 +21,22 @@ CREATE TABLE IF NOT EXISTS chunks (
 
 CREATE INDEX IF NOT EXISTS idx_chunks_document_id ON chunks (document_id);
 
+-- N:M relational tables for Named Entity Recognition (Issue #5)
+CREATE TABLE IF NOT EXISTS entities (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    text TEXT NOT NULL,
+    label TEXT NOT NULL,
+    UNIQUE(text, label)
+);
+
+CREATE TABLE IF NOT EXISTS chunk_entities (
+    chunk_id INTEGER NOT NULL,
+    entity_id INTEGER NOT NULL,
+    PRIMARY KEY (chunk_id, entity_id),
+    FOREIGN KEY (chunk_id) REFERENCES chunks (id) ON DELETE CASCADE,
+    FOREIGN KEY (entity_id) REFERENCES entities (id) ON DELETE CASCADE
+);
+
+CREATE INDEX IF NOT EXISTS idx_entities_label ON entities (label);
+CREATE INDEX IF NOT EXISTS idx_chunk_entities_entity_id ON chunk_entities (entity_id);
+
